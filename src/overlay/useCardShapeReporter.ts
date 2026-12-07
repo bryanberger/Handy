@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useLayoutEffect } from "react";
 import { commands } from "@/bindings";
 import type { StreamPhase, StreamTextEvent } from "@/bindings";
 import { cardMorphMs, cardShape, type OverlayState } from "./cardShape";
@@ -16,6 +16,7 @@ interface CardShapeReporterOptions {
   streamText: Pick<StreamTextEvent, "committed" | "tentative">;
   phase: StreamPhase;
   keepLiveOpen: boolean;
+  showRevision: number;
 }
 
 /**
@@ -35,11 +36,12 @@ export function useCardShapeReporter({
   streamText,
   phase,
   keepLiveOpen,
+  showRevision,
 }: CardShapeReporterOptions): void {
   const shape = cardShape(state, streamText, phase, keepLiveOpen);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isVisible || !glassActive) return;
     void commands.setOverlayCardShape(shape, cardMorphMs());
-  }, [shape, isVisible, glassActive]);
+  }, [shape, isVisible, glassActive, showRevision]);
 }

@@ -76,6 +76,7 @@ const paintOverlayTheme = (
 const RecordingOverlay: React.FC = () => {
   const { t } = useTranslation();
   const [isVisible, setIsVisible] = useState(false);
+  const [showRevision, setShowRevision] = useState(0);
   const [state, setState] = useState<OverlayState>("recording");
   // `Stream::play()` returning does not mean hardware callbacks are flowing.
   // Stay visually in an arming state until the backend processes the first
@@ -219,6 +220,7 @@ const RecordingOverlay: React.FC = () => {
           setLoadNoticeShown(false);
           setSession((s) => s + 1); // remount the card fresh for this session
         }
+        setShowRevision(revision);
         setIsVisible(true);
       });
 
@@ -378,6 +380,7 @@ const RecordingOverlay: React.FC = () => {
     streamText,
     phase,
     keepLiveOpen,
+    showRevision,
   });
 
   if (!isVisible && !shownNotice) return null;

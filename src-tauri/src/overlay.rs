@@ -752,9 +752,15 @@ fn show_overlay_state_on_main(
             // Re-assert bounds after show(): the pre-show move crosses the DPI
             // boundary, and tao's WM_DPICHANGED reflow clobbers the first placement.
             #[cfg(target_os = "windows")]
-            if let Err(error) =
-                place_windows_overlay(app_handle, &overlay_window, width, height, edge_slack)
-            {
+            if let Err(error) = place_windows_overlay(
+                app_handle,
+                &overlay_window,
+                width,
+                height,
+                anchor,
+                margin,
+                edge_slack,
+            ) {
                 log::error!("Failed to re-assert recording overlay position: {error}");
             }
 
@@ -1209,13 +1215,12 @@ fn update_overlay_position_on_main(
 /// landing between the two would size the window for one Material and light the
 /// blur for the other. Resolving is cache-only, so it is safe there.
 pub fn set_card_shape(app_handle: &AppHandle, shape: OverlayCardShape, duration_ms: u32) {
-    let previous = set_current_card_shape(shape);
-
-    // Whether the window is mapped decides between animating the frame and
-    // snapping it. `is_visible()` is an AppKit read on macOS, so it is taken in
-    // the same main-thread hop that acts on it, not the handler's own thread.
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || {
+        if !OVERLAY_SESSION_ACTIVE.load(Ordering::SeqCst) {
+            return;
+        }
+        let previous = set_current_card_shape(shape);
         let resolved = crate::overlay_theme::resolve(&handle);
         let material = resolved.effective_material;
         let window = OverlayWindowState::new(shape, &resolved, current_overlay_position());
@@ -1223,11 +1228,8 @@ pub fn set_card_shape(app_handle: &AppHandle, shape: OverlayCardShape, duration_
         let radius = window.corner_radius();
         let shadow = crate::overlay_glass::window_shadow(material, window.shadow_strength());
 
-        let visible = handle
-            .get_webview_window("recording_overlay")
-            .and_then(|window| window.is_visible().ok())
-            .unwrap_or(false);
-        if material == Material::Glass && previous != shape && visible {
+        if material == Material::Glass && previous != shape {
+            record_window_state(window);
             crate::overlay_glass::morph_frame(&handle, material, shadow, size, radius, duration_ms);
         } else {
             // Reveals under Glass; under Flat this is what takes a blur left

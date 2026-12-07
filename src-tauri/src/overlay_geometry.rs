@@ -264,7 +264,8 @@ impl OverlayCardShape {
     /// starts at `open = false, collapsed = false` -> [`Self::LivePill`].
     pub(crate) fn initial_for(state: &str) -> Self {
         match state {
-            "transcribing" | "processing" => Self::CompactWorking,
+            "transcribing" | "processing" | "notice" => Self::CompactWorking,
+            "live_notice" => Self::LiveWorking,
             "streaming" => Self::LivePill,
             _ => Self::CompactRest, // "recording"
         }

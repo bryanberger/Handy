@@ -1,4 +1,5 @@
 use crate::input;
+use crate::notices::Notice;
 use crate::overlay_geometry::{
     native_update_needed, MonitorBounds, OverlayCardShape, OverlayWindowState, CARD_FADE_MS,
 };
@@ -7,7 +8,7 @@ use crate::settings;
 use crate::settings::{OverlayPosition, OverlayStyle};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Listener, Manager, PhysicalPosition, PhysicalSize};
 
 #[cfg(not(target_os = "macos"))]
@@ -80,6 +81,26 @@ fn initial_overlay_window(app_handle: &AppHandle) -> OverlayWindowState {
     let position = settings::get_overlay_position(app_handle);
     update_overlay_position_cache(position);
     OverlayWindowState::initial(&crate::overlay_theme::resolve(app_handle), position)
+}
+
+const NOTICE_STATE: &str = "notice";
+const LIVE_NOTICE_STATE: &str = "live_notice";
+
+/// How long a notice holds before the overlay fades it.
+const NOTICE_HOLD: Duration = Duration::from_secs(4);
+
+fn is_live_state(state: &str) -> bool {
+    state == "streaming" || state == LIVE_NOTICE_STATE
+}
+
+/// The notice form that matches the session it replaces, so the window never
+/// changes size for one. A notice with no session gets the compact form.
+fn notice_state(session_is_live: bool) -> &'static str {
+    if session_is_live {
+        LIVE_NOTICE_STATE
+    } else {
+        NOTICE_STATE
+    }
 }
 
 static LAST_MIC_LEVEL_EMIT: AtomicU64 = AtomicU64::new(0);
@@ -351,6 +372,18 @@ fn calculate_overlay_position(
     ))
 }
 
+/// Windows accessibility text size (Settings > Accessibility > Text size), a
+/// separate axis from display scaling that WebView2 applies as a document zoom.
+#[cfg(target_os = "windows")]
+fn windows_text_scale_factor() -> f64 {
+    // Absent until the user moves the slider off 100%; stored as a percentage.
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Accessibility")
+        .and_then(|key| key.get_value::<u32, _>("TextScaleFactor"))
+        .map(|percent| (percent as f64 / 100.0).clamp(1.0, 2.25))
+        .unwrap_or(1.0)
+}
+
 /// Moves and sizes the overlay in one native SetWindowPos, bypassing tao's
 /// current-DPI logical conversion that mislands cross-monitor moves.
 #[cfg(target_os = "windows")]
@@ -367,14 +400,14 @@ fn place_windows_overlay(
 
     let monitor = overlay_monitor_bounds(app_handle)
         .ok_or_else(|| "failed to determine the monitor containing the cursor".to_string())?;
-    let scale = monitor.scale;
+    let text_scale = windows_text_scale_factor();
     let (x, y, width, height) = crate::overlay_geometry::windows_overlay_bounds(
         &monitor,
-        logical_width,
-        logical_height,
+        logical_width * text_scale,
+        logical_height * text_scale,
         position,
         margin,
-        edge_slack,
+        edge_slack * text_scale,
     );
     let hwnd = overlay_window
         .hwnd()
@@ -394,12 +427,13 @@ fn place_windows_overlay(
     }
 
     log::debug!(
-        "windows overlay bounds: x={} y={} width={} height={} scale={}",
+        "windows overlay bounds: x={} y={} width={} height={} scale={} text_scale={}",
         x,
         y,
         width,
         height,
-        scale
+        monitor.scale,
+        text_scale
     );
     Ok(())
 }
@@ -432,6 +466,17 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
         }
     }
 
+    // On X11 the overlay must stay resizable. tao turns resizing off on the
+    // first map, and GTK then sizes a non-resizable window to its content's
+    // natural size, which WebKitWebView reports as 200px tall. The window
+    // grew past the 50px its position was computed for, and the card, anchored
+    // to the window's bottom edge, was drawn below the screen (#1950). The
+    // window has no decorations, so this offers the user nothing new.
+    #[cfg(target_os = "linux")]
+    let resizable = !utils::is_wayland();
+    #[cfg(not(target_os = "linux"))]
+    let resizable = false;
+
     // Position starts unset — update_overlay_position() sets the correct
     // LogicalPosition before the overlay is shown.
     let mut builder = WebviewWindowBuilder::new(
@@ -440,7 +485,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
         tauri::WebviewUrl::App("src/overlay/index.html".into()),
     )
     .title("Recording")
-    .resizable(false)
+    .resizable(resizable)
     .inner_size(width, height)
     .shadow(false)
     .maximizable(false)
@@ -474,6 +519,11 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
                     debug!("GTK layer shell initialized for overlay window");
                 } else {
                     debug!("GTK layer shell not available, falling back to regular window");
+                    // X11 fallback: otherwise the WM activates the overlay on map and steals focus (#2316)
+                    if let Ok(gtk_window) = window.gtk_window() {
+                        use gtk::prelude::GtkWindowExt;
+                        gtk_window.set_focus_on_map(false);
+                    }
                 }
             }
 
@@ -543,6 +593,10 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 }
 
 fn show_overlay_state(app_handle: &AppHandle, state: &str) {
+    show_overlay(app_handle, state, None);
+}
+
+fn show_overlay(app_handle: &AppHandle, state: &str, notice: Option<Notice>) {
     // Whether the overlay shows at all is governed by overlay_style; position
     // only chooses Top vs Bottom placement. Checked here (off the main thread)
     // so the common overlay-disabled case never pays for a main-thread hop.
@@ -550,6 +604,7 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     if settings.overlay_style == OverlayStyle::None {
         return;
     }
+
     // Refreshed on every show, so the edge the theme paths resolve
     // `edge_margin` against cannot drift from the setting for longer than one
     // recording.
@@ -573,8 +628,9 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // inline when already on the main thread, so this never deadlocks.
     let handle = app_handle.clone();
     let state = state.to_string();
-    let _ = app_handle
-        .run_on_main_thread(move || show_overlay_state_on_main(&handle, &state, resolved, anchor));
+    let _ = app_handle.run_on_main_thread(move || {
+        show_overlay_state_on_main(&handle, &state, resolved, anchor, notice)
+    });
 }
 
 fn show_overlay_state_on_main(
@@ -582,6 +638,7 @@ fn show_overlay_state_on_main(
     state: &str,
     resolved: crate::overlay_theme::ResolvedOverlayTheme,
     anchor: OverlayPosition,
+    notice: Option<Notice>,
 ) {
     let material = resolved.effective_material;
 
@@ -613,6 +670,18 @@ fn show_overlay_state_on_main(
         // (see `hide_recording_overlay`).
         let generation = OVERLAY_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         OVERLAY_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+        OVERLAY_SESSION_SHOWING.store(notice.is_none(), Ordering::SeqCst);
+        OVERLAY_SESSION_LIVE.store(is_live_state(state), Ordering::SeqCst);
+        if notice.is_some() {
+            OVERLAY_NOTICE_GENERATION.store(generation, Ordering::SeqCst);
+            let handle = app_handle.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(NOTICE_HOLD);
+                if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation {
+                    hide_recording_overlay(&handle);
+                }
+            });
+        }
 
         #[cfg(target_os = "linux")]
         let shown_with_layer_shell = if LAYER_SHELL_ACTIVE.load(Ordering::SeqCst) {
@@ -704,6 +773,9 @@ fn show_overlay_state_on_main(
             // also takes. A signal between them would find an empty slot and
             // leave this show unreplayed forever.
             let mut pending = pending_show_slot();
+            if let Some(notice) = &notice {
+                let _ = overlay_window.emit("overlay-notice", notice);
+            }
             if let Err(error) = overlay_window.emit("show-overlay", state) {
                 log::warn!("Failed to hand the '{state}' overlay state to the webview: {error}");
             }
@@ -711,7 +783,7 @@ fn show_overlay_state_on_main(
             // so remember a show it was too young to hear. Once the page has
             // ever been ready this stores nothing.
             let webview_ready = OVERLAY_WEBVIEW_READY.load(Ordering::SeqCst);
-            *pending = pending_show_for(webview_ready, state, generation);
+            *pending = pending_show_for(webview_ready, state, generation, notice);
         }
 
         // The webview's first card-shape report for this session reveals the
@@ -750,6 +822,7 @@ struct PendingShow {
     state: String,
     /// The [`OVERLAY_SHOW_GENERATION`] this show belongs to.
     generation: u64,
+    notice: Option<Notice>,
 }
 
 /// The one show waiting on the overlay page, if any.
@@ -758,10 +831,16 @@ static PENDING_SHOW: Mutex<Option<PendingShow>> = Mutex::new(None);
 /// What a show has to leave behind for the readiness signal. A show the page
 /// received needs no replay and clears whatever an earlier one left, so at most
 /// one show is ever pending.
-fn pending_show_for(webview_ready: bool, state: &str, generation: u64) -> Option<PendingShow> {
+fn pending_show_for(
+    webview_ready: bool,
+    state: &str,
+    generation: u64,
+    notice: Option<Notice>,
+) -> Option<PendingShow> {
     (!webview_ready).then(|| PendingShow {
         state: state.to_string(),
         generation,
+        notice,
     })
 }
 
@@ -771,10 +850,8 @@ fn pending_show_for(webview_ready: bool, state: &str, generation: u64) -> Option
 /// A hide clears the pending show outright; the generation catches the rest.
 /// A show that raced the signal bumped the counter and reached the page on its
 /// own, so replaying the older state would put the wrong card on screen.
-fn show_to_replay(pending: Option<PendingShow>, generation: u64) -> Option<String> {
-    pending
-        .filter(|pending| pending.generation == generation)
-        .map(|pending| pending.state)
+fn show_to_replay(pending: Option<PendingShow>, generation: u64) -> Option<PendingShow> {
+    pending.filter(|pending| pending.generation == generation)
 }
 
 /// The pending-show slot, recovered from a poisoned lock, since it holds a
@@ -811,7 +888,7 @@ fn note_overlay_webview_ready(app_handle: &AppHandle) {
     };
 
     let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
-    let Some(state) = show_to_replay(pending, generation) else {
+    let Some(PendingShow { state, notice, .. }) = show_to_replay(pending, generation) else {
         return;
     };
 
@@ -819,7 +896,7 @@ fn note_overlay_webview_ready(app_handle: &AppHandle) {
     // Off the event's own thread, because a show re-reads the theme file,
     // which must not happen on the main thread.
     let handle = app_handle.clone();
-    std::thread::spawn(move || show_overlay_state(&handle, &state));
+    std::thread::spawn(move || show_overlay(&handle, &state, notice));
 }
 
 /// True from the moment a show maps the overlay window until the hide that
@@ -921,6 +998,30 @@ pub fn show_transcribing_overlay(app_handle: &AppHandle) {
 /// Shows the processing overlay window
 pub fn show_processing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "processing");
+}
+
+/// Shows `notice` in place of the session's overlay and fades it after
+/// [`NOTICE_HOLD`] unless something newer has shown. With the overlay off, it
+/// still hides the session's overlay in case the setting changed mid-session.
+pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
+    if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
+        hide_recording_overlay(app_handle);
+        return;
+    }
+    let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
+    show_overlay(app_handle, state, Some(notice.clone()));
+}
+
+/// Hides the notice early, unless a new session has replaced it.
+pub fn dismiss_overlay_notice(app_handle: &AppHandle) {
+    let shown = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
+    if OVERLAY_NOTICE_GENERATION.load(Ordering::SeqCst) == shown {
+        hide_recording_overlay(app_handle);
+    }
+}
+
+pub fn is_session_showing() -> bool {
+    OVERLAY_SESSION_SHOWING.load(Ordering::SeqCst)
 }
 
 /// Updates the overlay window position and size from the current settings, for
@@ -1144,8 +1245,21 @@ pub fn set_card_shape(app_handle: &AppHandle, shape: OverlayCardShape, duration_
 /// the instant it drained, well inside the 300 ms hide delay.
 static OVERLAY_SHOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// The show generation of the latest notice; it's on screen while this matches
+/// `OVERLAY_SHOW_GENERATION`.
+static OVERLAY_NOTICE_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Set while the overlay shows a recording or transcribing session.
+static OVERLAY_SESSION_SHOWING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the overlay's current session uses the Live window. The style alone
+/// can't say: a model that doesn't stream gets the compact pill under Live too.
+static OVERLAY_SESSION_LIVE: AtomicBool = AtomicBool::new(false);
+
 /// Hides the recording overlay window with fade-out animation
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
+    OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+    OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
     // Always hide the overlay regardless of settings - if setting was changed while recording,
     // we still want to hide it properly
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
@@ -1246,6 +1360,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_notice_keeps_the_size_of_its_session() {
+        for (session, live) in [("streaming", true), ("recording", false)] {
+            assert_eq!(is_live_state(notice_state(is_live_state(session))), live);
+            assert_eq!(is_live_state(session), live);
+        }
+    }
+
+    #[test]
     fn monitor_hit_test_uses_half_open_physical_bounds() {
         let position = PhysicalPosition::new(-2560, -200);
         let size = PhysicalSize::new(2560, 1440);
@@ -1262,19 +1384,23 @@ mod tests {
     #[test]
     fn a_show_the_overlay_page_cannot_hear_yet_is_remembered() {
         assert_eq!(
-            pending_show_for(false, "recording", 7),
+            pending_show_for(false, "recording", 7, None),
             Some(PendingShow {
                 state: "recording".to_string(),
                 generation: 7,
+                notice: None,
             })
         );
-        assert_eq!(pending_show_for(true, "recording", 7), None);
+        assert_eq!(pending_show_for(true, "recording", 7, None), None);
     }
 
     #[test]
     fn readiness_re_runs_the_show_that_was_missed() {
-        let pending = pending_show_for(false, "streaming", 3);
-        assert_eq!(show_to_replay(pending, 3), Some("streaming".to_string()));
+        let pending = pending_show_for(false, "streaming", 3, None);
+        assert_eq!(
+            show_to_replay(pending, 3).map(|pending| pending.state),
+            Some("streaming".to_string())
+        );
     }
 
     /// Nothing pending, and a pending show the overlay has moved past, both
@@ -1282,7 +1408,7 @@ mod tests {
     #[test]
     fn readiness_never_re_runs_a_stale_show() {
         assert_eq!(show_to_replay(None, 3), None);
-        let pending = pending_show_for(false, "streaming", 3);
+        let pending = pending_show_for(false, "streaming", 3, None);
         assert_eq!(show_to_replay(pending, 4), None);
     }
 

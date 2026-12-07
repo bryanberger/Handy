@@ -43,8 +43,10 @@ export function cardMorphMs(): number {
 export function liveCardState(
   hasText: boolean,
   working: boolean,
+  keepOpen = false,
 ): { open: boolean; collapsed: boolean } {
-  return { open: hasText, collapsed: working && !hasText };
+  const open = hasText || keepOpen;
+  return { open, collapsed: working && !open };
 }
 
 /**
@@ -60,16 +62,25 @@ export function cardShape(
   state: OverlayState,
   streamText: Pick<StreamTextEvent, "committed" | "tentative">,
   phase: StreamPhase,
+  keepLiveOpen = false,
 ): OverlayCardShape {
-  if (state === "streaming") {
+  if (state === "streaming" || state === "live_notice") {
     const hasText =
       streamText.committed.length > 0 || streamText.tentative.length > 0;
-    const { open, collapsed } = liveCardState(hasText, phase === "working");
+    const { open, collapsed } = liveCardState(
+      hasText,
+      state === "live_notice" || phase === "working",
+      keepLiveOpen,
+    );
     if (open) return "live_open";
     if (collapsed) return "live_working";
     return "live_pill";
   }
-  if (state === "transcribing" || state === "processing") {
+  if (
+    state === "transcribing" ||
+    state === "processing" ||
+    state === "notice"
+  ) {
     return "compact_working";
   }
   return "compact_rest"; // "recording"

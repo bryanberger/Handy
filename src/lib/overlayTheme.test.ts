@@ -1131,3 +1131,22 @@ describe("the boundary re-validation", () => {
     });
   });
 });
+
+test("legacy WebKit receives rgba for custom glass and palette-dependent colors", () => {
+  const vars = resolveOverlayThemeVars(
+    resolved(
+      {
+        accent: "#112233",
+        glass_tint: 0.5,
+        border: "#334455",
+        border_opacity: 0.25,
+      },
+      "glass",
+    ),
+    { background: "#aabbcc", text: "#ddeeff" },
+  );
+  expect(vars["--s-accent-soft"]).toBe("rgba(17, 34, 51, 0.2)");
+  expect(vars["--s-surface"]).toBe("rgba(170, 187, 204, 0.5)");
+  expect(vars["--s-border"]).toBe("rgba(51, 68, 85, 0.25)");
+  expect(vars["--s-muted"]).toBe("rgba(221, 238, 255, 0.78)");
+});

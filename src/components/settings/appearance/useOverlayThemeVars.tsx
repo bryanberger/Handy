@@ -10,7 +10,7 @@ import type { Material, OverlayTheme, ResolvedOverlayTheme } from "@/bindings";
 import {
   INHERIT_ALL,
   OVERLAY_THEME_COLOR_PROPERTIES,
-  resolveOverlayThemeVars,
+  overlayThemeVarsForDocument,
   type OverlayColorKey,
   type OverlayThemeKey,
 } from "@/lib/overlayTheme";
@@ -209,13 +209,13 @@ export function useOverlayThemeVars(
   // force four pointless style recalculations per frame of a Size Scale drag.
   const colorVars = useStableMap(
     useMemo(() => {
-      const vars = resolveOverlayThemeVars(mergedTheme);
+      const vars = overlayThemeVarsForDocument(mergedTheme);
       return Object.fromEntries(
         OVERLAY_THEME_COLOR_PROPERTIES.filter(
           (property) => vars[property] !== undefined,
         ).map((property) => [property, vars[property]]),
       );
-    }, [mergedTheme]),
+    }, [mergedTheme, remeasureSignal]),
   );
   // Only the colours reach the probe host, which exists to read colours back. A
   // length written there would re-style it every frame of a Size Scale drag to

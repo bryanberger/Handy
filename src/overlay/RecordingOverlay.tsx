@@ -4,16 +4,21 @@ import "./RecordingOverlay.css";
 import { commands, events } from "@/bindings";
 import type {
   ResolvedOverlayTheme,
+  Notice,
   StreamPhase,
   StreamPhaseEvent,
   StreamTextEvent,
   StreamWorkKind,
   WaveformStyle,
 } from "@/bindings";
+import { useTranslation } from "react-i18next";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
+import { noticeDisplay } from "@/lib/notices";
+import type { ModelStateEvent } from "@/lib/types/events";
 import {
   applyOverlayTheme,
   BOOLEAN_INHERIT,
+  getStoredOverlayTheme,
   storeOverlayTheme,
   switchToken,
   WAVEFORM_STYLE_INHERIT,
@@ -27,11 +32,15 @@ import {
   drawnWaveformStyle,
   isCanvasWaveformStyle,
 } from "./waveform/waveformStyles";
+const isNoticeState = (state: OverlayState) =>
+  state === "notice" || state === "live_notice";
 
 // Number of reactive bars in the waveform (the simple, smoothed style shared by
 // every overlay form). Mic levels arrive as LEVEL_BUCKETS FFT buckets; we take
 // the first N.
 const WAVE_BARS = 9;
+const SLOW_MODEL_LOAD_MS = 2000;
+const OVERLAY_FADE_MS = 200;
 
 /** The theme facts this component keeps in state, because the card's markup
  *  reads them rather than a custom property. */
@@ -64,24 +73,25 @@ const paintOverlayTheme = (
   return themeFacts(resolved);
 };
 
-// Paint a persisted theme and store it for the next boot. The show pull and the
-// change push both do this. A draft does not. It is unpersisted, so mirroring it
-// would paint a restart's first frame with a theme the user never settled on.
-const paintAndStoreOverlayTheme = (
-  resolved: ResolvedOverlayTheme,
-): OverlayThemeFacts => {
-  const facts = paintOverlayTheme(resolved);
-  storeOverlayTheme(resolved);
-  return facts;
-};
-
 const RecordingOverlay: React.FC = () => {
+  const { t } = useTranslation();
   const [isVisible, setIsVisible] = useState(false);
   const [state, setState] = useState<OverlayState>("recording");
   // `Stream::play()` returning does not mean hardware callbacks are flowing.
   // Stay visually in an arming state until the backend processes the first
   // actual microphone sample chunk.
   const [captureReady, setCaptureReady] = useState(false);
+  // Recording starts while the model loads in the background. Say so, otherwise
+  // a cold start looks like an empty Live preview that ignores speech, then a
+  // hung "Transcribing..." spinner. Once recording stops, any in-flight load is
+  // the wait, so the working label reflects it immediately; the Live notice
+  // waits for the load to be slow so fast loads don't flash it mid-speech.
+  const [modelLoading, setModelLoading] = useState(false);
+  const [modelLoadSlow, setModelLoadSlow] = useState(false);
+  const modelLoadTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  // Latched per Live session: once the loading notice has opened the panel, keep
+  // it open after the load so it doesn't collapse and reopen when text arrives.
+  const [loadNoticeShown, setLoadNoticeShown] = useState(false);
   const [levels, setLevels] = useState<number[]>(Array(WAVE_BARS).fill(0));
   const [streamText, setStreamText] = useState<StreamTextEvent>({
     committed: "",
@@ -109,6 +119,8 @@ const RecordingOverlay: React.FC = () => {
   // and the two waveform lengths it caches. A number rather than the facts
   // object above, because a repaint that changes no fact still moves a colour.
   const [themeRevision, setThemeRevision] = useState(0);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
   const smoothedLevelsRef = useRef<number[]>(Array(LEVEL_BUCKETS).fill(0));
   // Whether the waveform is on a canvas, read by the microphone listener,
@@ -134,7 +146,11 @@ const RecordingOverlay: React.FC = () => {
       // Every repaint lands here: it holds the facts the markup reads, tells
       // the microphone listener whether a canvas is drawing, and moves the
       // revision a canvas style re-measures on.
-      const painted = (facts: OverlayThemeFacts) => {
+      let paintedTheme = getStoredOverlayTheme();
+      const painted = (resolved: ResolvedOverlayTheme, persist = false) => {
+        paintedTheme = resolved;
+        const facts = paintOverlayTheme(resolved);
+        if (persist) storeOverlayTheme(resolved);
         // A style the user just picked deserves a fresh try at a canvas.
         if (paintedStyleRef.current !== facts.waveformStyle) {
           paintedStyleRef.current = facts.waveformStyle;
@@ -147,9 +163,17 @@ const RecordingOverlay: React.FC = () => {
         );
         setThemeRevision((revision) => revision + 1);
       };
+      const unlistenNotice = await listen<Notice>("overlay-notice", (event) => {
+        clearTimeout(fadeTimerRef.current);
+        setNotice(event.payload);
+      });
 
+      let showRevision = 0;
       const unlistenShow = await listen("show-overlay", async (event) => {
+        const revision = ++showRevision;
         const overlayState = event.payload as OverlayState;
+        clearTimeout(fadeTimerRef.current);
+        if (!isNoticeState(overlayState)) setNotice(null);
         // Reset synchronously before settings I/O. A fast microphone can emit
         // recording-ready while the awaits below are in flight; resetting after
         // them would overwrite that event and leave the overlay stuck arming.
@@ -161,6 +185,7 @@ const RecordingOverlay: React.FC = () => {
         }
 
         await syncLanguageFromSettings();
+        if (revision !== showRevision) return;
         // The Live panel flows downward from a top overlay and upward from a
         // bottom one; read the placement so the layout can flip to match.
         // This pulls the overlay theme alongside it, one round trip for both,
@@ -170,6 +195,7 @@ const RecordingOverlay: React.FC = () => {
             commands.getAppSettings(),
             commands.getResolvedOverlayTheme(),
           ]);
+          if (revision !== showRevision) return;
           if (settings.status === "ok") {
             setPosition(
               settings.data.overlay_position === "top" ? "top" : "bottom",
@@ -179,24 +205,34 @@ const RecordingOverlay: React.FC = () => {
             // Painted here, not in an effect. The custom properties and
             // `data-material` must be on the root before the first painted
             // frame, which an effect would leave to React's batching.
-            painted(paintAndStoreOverlayTheme(resolved.data));
+            painted(resolved.data, true);
           }
         } catch {
           // Keep the previous/default placement and theme if either read fails.
         }
+        if (revision !== showRevision) return;
         setState(overlayState);
         if (overlayState === "streaming") {
           setPhase("listening");
           setWorkKind("transcribing");
           setElapsed(0);
+          setLoadNoticeShown(false);
           setSession((s) => s + 1); // remount the card fresh for this session
         }
         setIsVisible(true);
       });
 
       const unlistenHide = await listen("hide-overlay", () => {
+        showRevision++;
         setIsVisible(false);
         setCaptureReady(false);
+        // A notice keeps rendering while it fades. Dropping the transcript here
+        // stops a later notice from showing an old session's text.
+        clearTimeout(fadeTimerRef.current);
+        fadeTimerRef.current = setTimeout(() => {
+          setNotice(null);
+          setStreamText({ committed: "", tentative: "" });
+        }, OVERLAY_FADE_MS);
       });
 
       const unlistenReady = await listen("recording-ready", () => {
@@ -226,21 +262,27 @@ const RecordingOverlay: React.FC = () => {
       // The theme can change while the overlay is visible (a token committed
       // in the Appearance tab), so repaint on every push too.
       const unlistenTheme = await events.resolvedOverlayTheme.listen((event) =>
-        painted(paintAndStoreOverlayTheme(event.payload)),
+        painted(event.payload, true),
       );
 
       // The same repaint for a theme still being edited. A draft arrives per
       // animation frame while a slider is dragged, so this handler only paints.
       const unlistenDraft = await events.overlayThemeDraft.listen((event) =>
-        painted(paintOverlayTheme(event.payload.resolved)),
+        painted(event.payload.resolved),
       );
 
-      // The app theme is applied in `main.tsx`, which repaints no overlay
-      // token, so nothing above moves. A canvas style still has to re-read its
-      // colours: the accent follows the app palette.
-      const unlistenAppTheme = await listen("theme-changed", () =>
-        setThemeRevision((revision) => revision + 1),
+      const repaintForAppTheme = () => {
+        requestAnimationFrame(() => {
+          if (paintedTheme) painted(paintedTheme);
+          else setThemeRevision((revision) => revision + 1);
+        });
+      };
+      const unlistenAppTheme = await listen(
+        "theme-changed",
+        repaintForAppTheme,
       );
+      const systemTheme = matchMedia("(prefers-color-scheme: dark)");
+      systemTheme.addEventListener("change", repaintForAppTheme);
 
       const unlistenPhase = await events.streamPhaseEvent.listen((event) => {
         const payload: StreamPhaseEvent = event.payload;
@@ -248,12 +290,39 @@ const RecordingOverlay: React.FC = () => {
         if (payload.kind) setWorkKind(payload.kind);
       });
 
+      // The backend ends every `loading_started` with exactly one of completed
+      // or failed, so only those end a load. Other events (e.g. `unloaded` from
+      // the idle watcher) aren't ordered against an in-flight load and must not
+      // clear it.
+      const unlistenModel = await listen<ModelStateEvent>(
+        "model-state-changed",
+        (event) => {
+          const type = event.payload.event_type;
+          if (type === "loading_started") {
+            clearTimeout(modelLoadTimerRef.current);
+            setModelLoading(true);
+            setModelLoadSlow(false);
+            modelLoadTimerRef.current = setTimeout(
+              () => setModelLoadSlow(true),
+              SLOW_MODEL_LOAD_MS,
+            );
+          } else if (
+            type === "loading_completed" ||
+            type === "loading_failed"
+          ) {
+            clearTimeout(modelLoadTimerRef.current);
+            setModelLoading(false);
+            setModelLoadSlow(false);
+          }
+        },
+      );
       // Tauri delivers events only to webviews already listening, so any
       // show before this point was dropped. This lets the backend re-run a
       // missed one, so the first preview after launch is not an empty window.
       void emit("overlay-webview-ready");
 
       return () => {
+        unlistenNotice();
         unlistenShow();
         unlistenHide();
         unlistenReady();
@@ -262,7 +331,11 @@ const RecordingOverlay: React.FC = () => {
         unlistenTheme();
         unlistenDraft();
         unlistenAppTheme();
+        systemTheme.removeEventListener("change", repaintForAppTheme);
         unlistenPhase();
+        unlistenModel();
+        clearTimeout(modelLoadTimerRef.current);
+        clearTimeout(fadeTimerRef.current);
       };
     };
 
@@ -276,19 +349,39 @@ const RecordingOverlay: React.FC = () => {
     return () => clearInterval(id);
   }, [state, isVisible, captureReady]);
 
+  // Keep the Live panel open after a slow load until work starts or text arrives.
+  useEffect(() => {
+    if (modelLoadSlow && state === "streaming") setLoadNoticeShown(true);
+  }, [modelLoadSlow, state, session]);
+
+  const shownNotice = isNoticeState(state) ? notice : null;
+  const hasText = Boolean(streamText.committed || streamText.tentative);
+  const noticeDisplayInfo = shownNotice
+    ? noticeDisplay(shownNotice.code)
+    : null;
+  const noticeDetail =
+    state === "live_notice" && shownNotice && !hasText
+      ? (noticeDisplayInfo?.explanation?.(t) ?? shownNotice.detail)
+      : null;
+  const loadingNotice =
+    state === "streaming" && modelLoadSlow && phase !== "working" && !hasText;
+  const keepLiveOpen =
+    Boolean(noticeDetail) ||
+    (state === "streaming" &&
+      phase !== "working" &&
+      (modelLoadSlow || loadNoticeShown));
+
   useCardShapeReporter({
     isVisible,
     glassActive: theme.glass,
     state,
     streamText,
     phase,
+    keepLiveOpen,
   });
 
-  if (!isVisible) return null;
+  if (!isVisible && !shownNotice) return null;
 
-  // The `.ov-stage` / `.scard` markup lives in OverlayCard so the Appearance
-  // tab's preview renders identically to a real dictation. This component owns
-  // only the Tauri listeners, the elapsed timer and the overlay position above.
   return (
     <OverlayCard
       state={state}
@@ -308,6 +401,20 @@ const RecordingOverlay: React.FC = () => {
       session={session}
       direction={direction}
       onCancel={() => commands.cancelOperation()}
+      visible={isVisible}
+      keepLiveOpen={keepLiveOpen}
+      modelLoading={modelLoading}
+      loadingNotice={loadingNotice}
+      notice={
+        shownNotice && noticeDisplayInfo
+          ? {
+              title: t(noticeDisplayInfo.title),
+              level: shownNotice.level,
+              detail: noticeDetail,
+              dismiss: () => commands.dismissOverlayNotice(),
+            }
+          : undefined
+      }
     />
   );
 };

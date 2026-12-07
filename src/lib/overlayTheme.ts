@@ -570,16 +570,34 @@ function edgeSlack(resolved: ResolvedOverlayTheme, slack: number): number {
  */
 export function resolveOverlayThemeVars(
   resolved: ResolvedOverlayTheme,
+  palette?: { background: string; text: string },
 ): Record<string, string> {
   const vars: Record<string, string> = {};
   const theme = resolved.theme;
   const material = effectiveMaterialOf(resolved);
   const glass = material === "glass";
 
+  const surface = validHex(theme.surface);
+  const text =
+    validHex(theme.text) ?? (surface ? autoForeground(surface) : null);
+  const mix = (color: string, strength: number) => {
+    if (!palette) return alphaMix(color, strength);
+    const hex = validHex(
+      color === "var(--s-text)"
+        ? (text ?? palette.text)
+        : color === "var(--color-background)"
+          ? palette.background
+          : color,
+    );
+    if (!hex) return alphaMix(color, strength);
+    const value = Number.parseInt(hex.slice(1), 16);
+    return `rgba(${value >> 16}, ${(value >> 8) & 255}, ${value & 255}, ${strength / 100})`;
+  };
+
   const accent = validHex(theme.accent);
   if (accent) {
     vars["--s-accent"] = accent;
-    vars["--s-accent-soft"] = alphaMix(accent, ACCENT_SOFT_PERCENT);
+    vars["--s-accent-soft"] = mix(accent, ACCENT_SOFT_PERCENT);
   }
 
   // The surface colour is shared by both Materials; its alpha is not. Flat
@@ -587,7 +605,6 @@ export function resolveOverlayThemeVars(
   // which lets an opaque Flat card and see-through Glass live in one theme.
   // With the colour unset the mix below substitutes its inherited input, which
   // is today's, so an alpha-only theme keeps a theme-aware card.
-  const surface = validHex(theme.surface);
   const opacity = validToken(theme, "surface_opacity");
   const tint = validToken(theme, "glass_tint");
   if (glass) {
@@ -597,32 +614,27 @@ export function resolveOverlayThemeVars(
     // that native tint is not trusted alone. Measured on macOS 26, a card that
     // painted nothing and left the tint to `tintColor` came out dark under a
     // Light app theme, transcript unreadable.
-    vars["--s-surface"] = alphaMix(
+    vars["--s-surface"] = mix(
       surface ?? "var(--color-background)",
       (tint ?? GLASS_TINT_INHERIT) * 100,
     );
   } else if (surface !== null || opacity !== null) {
-    vars["--s-surface"] = alphaMix(
+    vars["--s-surface"] = mix(
       surface ?? "var(--color-background)",
       (opacity ?? SURFACE_OPACITY_INHERIT) * 100,
     );
   }
 
-  const text = validHex(theme.text);
-  if (text) {
-    vars["--s-text"] = text;
-  } else if (surface) {
-    vars["--s-text"] = autoForeground(surface);
-  }
+  if (text) vars["--s-text"] = text;
 
   // The neutrals are alpha over the card in every case, so they stay correct
   // under Glass. They mix from `--s-text`, the property above when written,
   // the app's text colour when not.
   if (text !== null || surface !== null || glass) {
     const neutrals = NEUTRALS[material];
-    vars["--s-muted"] = alphaMix("var(--s-text)", neutrals.muted);
-    vars["--s-faint"] = alphaMix("var(--s-text)", neutrals.faint);
-    vars["--s-hair"] = alphaMix("var(--s-text)", neutrals.hair);
+    vars["--s-muted"] = mix("var(--s-text)", neutrals.muted);
+    vars["--s-faint"] = mix("var(--s-text)", neutrals.faint);
+    vars["--s-hair"] = mix("var(--s-text)", neutrals.hair);
   }
 
   // The card's edge. It has its own two tokens but also follows
@@ -643,7 +655,7 @@ export function resolveOverlayThemeVars(
     glass
   ) {
     const inherited = inheritedBorder(material, effectiveGlassStyleOf(theme));
-    vars["--s-border"] = alphaMix(
+    vars["--s-border"] = mix(
       border ?? inherited.color,
       (borderOpacity ?? inherited.opacity) * 100,
     );
@@ -769,6 +781,25 @@ export function overlayThemeStyleDelta(
  */
 const lastApplied = new WeakMap<HTMLElement, Record<string, string>>();
 
+/** Resolve inline colors using rgba on WebKit versions without color-mix. */
+export function overlayThemeVarsForDocument(
+  resolved: ResolvedOverlayTheme,
+): Record<string, string> {
+  if (
+    globalThis.CSS?.supports(
+      "color",
+      "color-mix(in srgb, red, transparent)",
+    ) !== false
+  ) {
+    return resolveOverlayThemeVars(resolved);
+  }
+  const style = getComputedStyle(document.documentElement);
+  return resolveOverlayThemeVars(resolved, {
+    background: style.getPropertyValue("--color-background").trim(),
+    text: style.getPropertyValue("--color-text").trim(),
+  });
+}
+
 /**
  * Write a resolved overlay theme onto an element and remove every property it
  * does not set. The removal is the point. Without it a token going back to
@@ -783,7 +814,7 @@ export function applyOverlayTheme(
   root: HTMLElement,
   resolved: ResolvedOverlayTheme | null,
 ): void {
-  const vars = resolved ? resolveOverlayThemeVars(resolved) : {};
+  const vars = resolved ? overlayThemeVarsForDocument(resolved) : {};
   // The first apply has no record to diff against, which is what `undefined`
   // from the map means. It passes on as an explicit `null`, the delta's own
   // name for "assume nothing, clear every property this module could have

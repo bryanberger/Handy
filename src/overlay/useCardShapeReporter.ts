@@ -15,6 +15,7 @@ interface CardShapeReporterOptions {
   state: OverlayState;
   streamText: Pick<StreamTextEvent, "committed" | "tentative">;
   phase: StreamPhase;
+  keepLiveOpen: boolean;
 }
 
 /**
@@ -33,8 +34,9 @@ export function useCardShapeReporter({
   state,
   streamText,
   phase,
+  keepLiveOpen,
 }: CardShapeReporterOptions): void {
-  const shape = cardShape(state, streamText, phase);
+  const shape = cardShape(state, streamText, phase, keepLiveOpen);
 
   useEffect(() => {
     if (!isVisible || !glassActive) return;

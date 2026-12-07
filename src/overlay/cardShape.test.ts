@@ -57,3 +57,12 @@ describe("cardShape", () => {
     expect(cardShape("recording", NO_TEXT, "listening")).toBe("compact_rest");
   });
 });
+
+test("loading and notice content keep the native Glass window in sync", () => {
+  expect(cardShape("streaming", NO_TEXT, "listening", true)).toBe("live_open");
+  expect(cardShape("notice", NO_TEXT, "working")).toBe("compact_working");
+  expect(cardShape("live_notice", NO_TEXT, "working")).toBe("live_working");
+  expect(cardShape("live_notice", NO_TEXT, "listening", true)).toBe(
+    "live_open",
+  );
+});

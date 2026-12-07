@@ -1,11 +1,13 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
+  NoticeLevel,
   StreamPhase,
   StreamTextEvent,
   StreamWorkKind,
   WaveformStyle,
 } from "@/bindings";
+import { NoticeBadgeIcon } from "@/components/icons/NoticeBadgeIcon";
 import { liveCardState } from "./cardShape";
 import { WaveformCanvas } from "./waveform/WaveformCanvas";
 import { isCanvasWaveformStyle } from "./waveform/waveformStyles";
@@ -24,11 +26,23 @@ export type OverlayState =
   | "recording"
   | "streaming"
   | "transcribing"
-  | "processing";
+  | "processing"
+  | "notice"
+  | "live_notice";
 
 export interface OverlayCardProps {
   state: OverlayState;
   captureReady: boolean;
+  visible?: boolean;
+  keepLiveOpen?: boolean;
+  modelLoading?: boolean;
+  loadingNotice?: boolean;
+  notice?: {
+    title: string;
+    level: NoticeLevel;
+    detail: string | null;
+    dismiss: () => void;
+  };
   levels: number[];
   streamText: StreamTextEvent;
   phase: StreamPhase;
@@ -92,11 +106,6 @@ export interface OverlayCardProps {
  * markup a real dictation does and cannot drift from it. It owns the card's own DOM
  * concerns, the live-text scroll pin and the top-edge overflow fade.
  *
- * The markup is verbatim except the three class names reading `isVisible`, state
- * `RecordingOverlay` keeps and never passes here. All three were constant, since
- * `RecordingOverlay` returns `null` when `!isVisible`. `isVisible ? "" : "leaving"` was
- * always `""` (the `.leaving` rule was dead CSS, deleted), `isVisible ? "show" : ""` and
- * `working && isVisible` took their true branch. All three are inlined at those values.
  */
 const OverlayCard: React.FC<OverlayCardProps> = ({
   state,
@@ -117,6 +126,11 @@ const OverlayCard: React.FC<OverlayCardProps> = ({
   direction,
   inert = false,
   onCancel,
+  visible = true,
+  keepLiveOpen = false,
+  modelLoading = false,
+  loadingNotice = false,
+  notice,
 }) => {
   const { t } = useTranslation();
   // True once live text overflows the cap. A top overlay fades its top edge only
@@ -135,7 +149,7 @@ const OverlayCard: React.FC<OverlayCardProps> = ({
     // Fade the top edge only once text overflows the cap.
     setOverflowing(el.scrollHeight > el.clientHeight + 1);
     if (pinnedRef.current) el.scrollTop = el.scrollHeight;
-  }, [streamText]);
+  }, [streamText, notice?.detail, loadingNotice]);
 
   // Each fresh streaming session starts pinned to the bottom, fade cleared.
   useEffect(() => {
@@ -247,18 +261,35 @@ const OverlayCard: React.FC<OverlayCardProps> = ({
   );
 
   // ---- Live overlay: a pill that sculpts open into a panel ----
-  if (state === "streaming") {
+  const noticeRow = notice && (
+    <button className="sbase snotice" type="button" onClick={notice.dismiss}>
+      <NoticeBadgeIcon className="nglyph" />
+      <span className="nlabel" title={notice.title}>
+        {notice.title}
+      </span>
+    </button>
+  );
+  const noticeClass = notice ? `level-${notice.level}` : "";
+  const transcribingLabel = t(
+    modelLoading ? "overlay.loadingModel" : "overlay.transcribing",
+  );
+
+  if (state === "streaming" || state === "live_notice") {
     const hasText =
       streamText.committed.length > 0 || streamText.tentative.length > 0;
-    const working = phase === "working";
+    const working = state === "streaming" && phase === "working";
     // Shared with `cardShape`, which reports the same two flags to the backend, so
     // the native window under Glass morphs with the card, not alongside it.
-    const { open, collapsed } = liveCardState(hasText, working);
+    const { open, collapsed } = liveCardState(
+      hasText,
+      working || state === "live_notice",
+      keepLiveOpen,
+    );
 
     return (
       <div
         dir={direction}
-        className={`ov-stage ${position}`}
+        className={`ov-stage ${position} ${notice ? `ov-fade ${visible ? "show" : ""}` : ""}`}
         {...inertAttribute(inert)}
       >
         <div
@@ -267,7 +298,7 @@ const OverlayCard: React.FC<OverlayCardProps> = ({
             // The Live pill, the one Live shape that rests. The resting classes
             // never meet `open` or `working`, so the width rules cannot collide.
             !open && !collapsed ? restingClasses : ""
-          }`}
+          }${noticeClass ? ` ${noticeClass}` : ""}`}
         >
           <div className="stext">
             <div className="stext-clip">
@@ -277,24 +308,36 @@ const OverlayCard: React.FC<OverlayCardProps> = ({
                 onScroll={handleStreamScroll}
               >
                 <p>
+                  {loadingNotice && (
+                    <span className="sloading">
+                      {t("overlay.loadingModel")}
+                    </span>
+                  )}
+                  {notice?.detail && (
+                    <span className="ndetail">{notice.detail}</span>
+                  )}
                   <span className="committed">
                     {streamText.committed ? streamText.committed + " " : ""}
                   </span>
                   <span className="tentative">{streamText.tentative}</span>
                   {/* Drop the blinking caret once finalizing. Nothing is being
                       captured, and a static spinner conveys the work. */}
-                  {!working && <span className="scaret" />}
+                  {!working && !loadingNotice && !notice && (
+                    <span className="scaret" />
+                  )}
                 </p>
               </div>
             </div>
           </div>
-          {working
-            ? workingRow(
-                workKind === "polishing"
-                  ? t("overlay.processing")
-                  : t("overlay.transcribing"),
-              )
-            : listeningRow(open)}
+          {notice
+            ? noticeRow
+            : working
+              ? workingRow(
+                  workKind === "polishing"
+                    ? t("overlay.processing")
+                    : transcribingLabel,
+                )
+              : listeningRow(open)}
         </div>
       </div>
     );
@@ -303,24 +346,27 @@ const OverlayCard: React.FC<OverlayCardProps> = ({
   // ---- Minimal overlay: exactly one row at a time. Waveform (recording), or a
   // spinner + label (transcribing / processing). Never both. The pill animates
   // its width between them; the cancel button is in both rows so it stays put.
-  const working = state === "transcribing" || state === "processing";
+  const working =
+    state === "transcribing" || state === "processing" || state === "notice";
   const workLabel =
-    state === "processing"
-      ? t("overlay.processing")
-      : t("overlay.transcribing");
+    state === "processing" ? t("overlay.processing") : transcribingLabel;
 
   return (
     <div
       dir={direction}
-      className={`ov-stage ${position} ov-fade show`}
+      className={`ov-stage ${position} ov-fade ${visible ? "show" : ""}`}
       {...inertAttribute(inert)}
     >
       <div
         className={`scard compact ${working ? "cworking" : ""} ${
           working ? "" : restingClasses
-        }`}
+        }${noticeClass ? ` ${noticeClass}` : ""}`}
       >
-        {working ? workingRow(workLabel) : listeningRow(false)}
+        {notice
+          ? noticeRow
+          : working
+            ? workingRow(workLabel)
+            : listeningRow(false)}
       </div>
     </div>
   );

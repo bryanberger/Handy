@@ -24,6 +24,11 @@ listen<Theme>("theme-changed", (event) => applyTheme(event.payload));
 // If it throws, the root already carries the last-known theme, not Handy's
 // built-in pink, and the show handler and `resolved-overlay-theme` reconcile it.
 applyOverlayTheme(document.documentElement, getStoredOverlayTheme());
+// The overlay floats over other apps, so a stray right-click must not open the
+// webview's default menu (Reload, Save as, Print, ...). Kept in dev for Inspect.
+if (import.meta.env.PROD) {
+  window.addEventListener("contextmenu", (e) => e.preventDefault());
+}
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

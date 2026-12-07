@@ -16,8 +16,6 @@
     "format:backend": "cd src-tauri && cargo fmt",
     "test:unit": "bun test src",
     "test:keyboard": "bun src/lib/utils/keyboard.test.ts",
-    "test:playwright": "playwright test",
-    "test:playwright:ui": "playwright test --ui",
     "check:translations": "bun scripts/check-translations.ts",
     "check:color-fallbacks": "bun scripts/check-color-fallbacks.ts",
     "check:model-languages": "bun scripts/check-model-language-coverage.ts",
@@ -56,7 +54,6 @@
     "zustand": "^5.0.8"
   },
   "devDependencies": {
-    "@playwright/test": "^1.64.1",
     "@tauri-apps/cli": "^2.11.0",
     "@types/node": "^24.9.1",
     "@types/react": "^18.3.26",

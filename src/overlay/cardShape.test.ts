@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { cardShape, liveCardState } from "./cardShape";
+import { cardMorphMs, cardShape, liveCardState } from "./cardShape";
 
 /**
  * Unit tests for the Live card's shape derivation. `OverlayCard` renders the
@@ -65,4 +65,12 @@ test("loading and notice content keep the native Glass window in sync", () => {
   expect(cardShape("live_notice", NO_TEXT, "listening", true)).toBe(
     "live_open",
   );
+});
+
+test("card morph duration is an integer millisecond value on WebKit", () => {
+  expect(cardMorphMs(" 0.46s ")).toBe(460);
+  expect(cardMorphMs("460ms")).toBe(460);
+  expect(cardMorphMs("0s")).toBe(0);
+  expect(cardMorphMs("125.6ms")).toBe(126);
+  expect(cardMorphMs("invalid")).toBe(460);
 });

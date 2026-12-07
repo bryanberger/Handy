@@ -20,15 +20,19 @@ const CARD_MORPH_MS_FALLBACK = 460;
  * Read from `--ov-morph-ms` on the overlay document, not duplicated here. The
  * same property drives `.scard`'s width and border-radius transitions, so the
  * backend's native window morph under Glass lasts exactly as long as the CSS
- * morph it replaces. Declared in ms, so the leading number is the value.
+ * morph it replaces. WebKit can serialize the custom property in seconds.
  */
-export function cardMorphMs(): number {
-  const declared = getComputedStyle(document.documentElement).getPropertyValue(
+export function cardMorphMs(
+  declared = getComputedStyle(document.documentElement).getPropertyValue(
     "--ov-morph-ms",
-  );
-  const parsed = Number.parseFloat(declared);
-  return Number.isFinite(parsed) && parsed >= 0
-    ? parsed
+  ),
+): number {
+  const duration = declared.trim();
+  const match = /^(\d+(?:\.\d+)?|\.\d+)(ms|s)$/.exec(duration);
+  if (!match) return CARD_MORPH_MS_FALLBACK;
+  const milliseconds = Number(match[1]) * (match[2] === "s" ? 1000 : 1);
+  return Number.isFinite(milliseconds)
+    ? Math.round(milliseconds)
     : CARD_MORPH_MS_FALLBACK;
 }
 
